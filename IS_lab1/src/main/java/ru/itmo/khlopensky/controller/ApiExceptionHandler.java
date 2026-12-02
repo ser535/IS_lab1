@@ -1,5 +1,8 @@
 package ru.itmo.khlopensky.controller;
 
+import com.fasterxml.jackson.core.exc.InputCoercionException;
+import com.fasterxml.jackson.databind.JsonMappingException;
+import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import jakarta.persistence.OptimisticLockException;
 import jakarta.validation.ConstraintViolationException;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -34,8 +37,30 @@ public class ApiExceptionHandler {
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
-    public ResponseEntity<?> unreadable() {
-        return error(HttpStatus.BAD_REQUEST, "Проверьте типы и диапазоны чисел. Целые числа не должны содержать дробную часть; расстояние и координаты должны помещаться в соответствующий тип.");
+    public ResponseEntity<?> unreadable(HttpMessageNotReadableException exception) {
+        String field = "";
+        Class<?> type = null;
+        for (Throwable cause = exception.getCause(); cause != null; cause = cause.getCause()) {
+            if (cause instanceof JsonMappingException mapping && field.isEmpty()) {
+                field = mapping.getPath().stream()
+                        .map(reference -> reference.getFieldName() == null
+                                ? "[" + reference.getIndex() + "]" : reference.getFieldName())
+                        .collect(Collectors.joining("."));
+            }
+            if (cause instanceof MismatchedInputException mismatch) type = mismatch.getTargetType();
+            if (cause instanceof InputCoercionException coercion) type = coercion.getTargetType();
+        }
+        String message = "Некорректное значение в JSON";
+        if (type == Long.class || type == long.class) {
+            message = "Ожидается целое число от " + Long.MIN_VALUE + " до " + Long.MAX_VALUE;
+        } else if (type == Integer.class || type == int.class) {
+            message = "Ожидается целое число от " + Integer.MIN_VALUE + " до " + Integer.MAX_VALUE;
+        } else if (type == Float.class || type == float.class) {
+            message = "Ожидается конечное число в диапазоне Float";
+        } else if (type == Double.class || type == double.class) {
+            message = "Ожидается конечное число в диапазоне Double";
+        }
+        return error(HttpStatus.BAD_REQUEST, field.isEmpty() ? "Не удалось прочитать JSON запроса" : field + ": " + message);
     }
 
     @ExceptionHandler({OptimisticLockException.class, ObjectOptimisticLockingFailureException.class})

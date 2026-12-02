@@ -54,7 +54,7 @@ public class RouteService {
     @Transactional(readOnly = true)
     public Route get(int id) {
         return repository.findById(id).orElseThrow(() ->
-                new ResponseStatusException(HttpStatus.NOT_FOUND, "Маршрут не найден или уже удалён"));
+                new ResponseStatusException(HttpStatus.NOT_FOUND, "Маршрут не найден"));
     }
 
     public Route create(RouteRequest request) {
@@ -79,7 +79,7 @@ public class RouteService {
         Route route = request.id() == null ? new Route() : repository.findById(request.id()).orElse(null);
         if (route == null) {
             if (!request.recreateDeleted()) {
-                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Маршрут удалён. Подтвердите повторное создание.");
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Маршрут не найден. Для создания нового маршрута подтвердите сохранение.");
             }
             route = new Route();
         } else if (route.getId() != null && (values.version() == null || values.version() != route.getVersion())) {
@@ -88,13 +88,13 @@ public class RouteService {
         Coordinates coordinates = coordinatesRepository.findById(values.coordinatesId()).orElse(null);
         if (coordinates == null) {
             if (!request.recreateDeleted() || request.coordinates() == null) {
-                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Координаты удалены. Подтвердите повторное создание.");
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "coordinatesId: координаты с ID " + values.coordinatesId() + " не найдены. Выберите существующие координаты или подтвердите создание новых.");
             }
             coordinates = referenceService.create(request.coordinates());
         }
-        Location from = restoreLocation(values.fromId(), request.from(), request.recreateDeleted());
+        Location from = restoreLocation(values.fromId(), request.from(), request.recreateDeleted(), "fromId");
         Location to = values.toId() == null ? null : values.toId().equals(values.fromId()) ? from
-                : restoreLocation(values.toId(), request.to(), request.recreateDeleted());
+                : restoreLocation(values.toId(), request.to(), request.recreateDeleted(), "toId");
         route.setName(values.name());
         route.setCoordinates(coordinates);
         route.setFrom(from);
@@ -105,10 +105,10 @@ public class RouteService {
         return repository.save(route);
     }
 
-    private Location restoreLocation(int id, LocationRequest snapshot, boolean recreate) {
+    private Location restoreLocation(int id, LocationRequest snapshot, boolean recreate, String field) {
         return locationRepository.findById(id).orElseGet(() -> {
             if (!recreate || snapshot == null) {
-                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Локация удалена. Подтвердите повторное создание.");
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, field + ": локация с ID " + id + " не найдена. Выберите существующую локацию или подтвердите создание новой.");
             }
             return referenceService.create(snapshot);
         });
@@ -174,9 +174,10 @@ public class RouteService {
 
     private void fill(Route route, RouteRequest request) {
         route.setName(request.name());
-        route.setCoordinates(referenceService.coordinates(request.coordinatesId()));
-        route.setFrom(referenceService.location(request.fromId()));
-        route.setTo(request.toId() == null ? null : referenceService.location(request.toId()));
+        route.setCoordinates(coordinatesRepository.findById(request.coordinatesId()).orElseThrow(() ->
+                new ResponseStatusException(HttpStatus.BAD_REQUEST, "coordinatesId: координаты с ID " + request.coordinatesId() + " не найдены")));
+        route.setFrom(restoreLocation(request.fromId(), null, false, "fromId"));
+        route.setTo(request.toId() == null ? null : restoreLocation(request.toId(), null, false, "toId"));
         route.setDistance(request.distance());
         route.setRating(request.rating());
     }

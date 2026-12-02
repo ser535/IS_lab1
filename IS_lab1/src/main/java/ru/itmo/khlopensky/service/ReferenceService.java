@@ -68,6 +68,24 @@ public class ReferenceService {
         return locationRepository.save(result);
     }
 
+    public Coordinates update(int id, CoordinatesRequest request) {
+        Coordinates result = coordinates(id);
+        result.setX(request.x());
+        result.setY(request.y());
+        events.publishEvent(new ChangeSocket.Changed());
+        return result;
+    }
+
+    public Location update(int id, LocationRequest request) {
+        Location result = location(id);
+        result.setX(request.x());
+        result.setY(request.y());
+        result.setZ(request.z());
+        result.setName(request.name());
+        events.publishEvent(new ChangeSocket.Changed());
+        return result;
+    }
+
     public void deleteCoordinates(int id) {
         Coordinates coordinates = coordinates(id);
         routeRepository.deleteByCoordinatesId(id);

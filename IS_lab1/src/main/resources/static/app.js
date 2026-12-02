@@ -15,6 +15,8 @@ const state = {
 };
 let refreshPromise;
 let refreshPending = false;
+let pendingChanges = 0;
+let changeSocket;
 const sortFields = {
     id: 'ID',
     name: 'Название',
@@ -150,6 +152,7 @@ function renderCoordinatesTable() {
             <td>${escapeHtml(coordinates.x)}</td>
             <td>${escapeHtml(coordinates.y)}</td>
             <td>
+                <button data-edit-reference="coordinates" data-id="${coordinates.id}">Изменить</button>
                 <button data-delete-reference="coordinates" data-id="${coordinates.id}">Удалить</button>
             </td>
         </tr>
@@ -172,6 +175,7 @@ function renderLocationsTable() {
             <td>${location.y}</td>
             <td>${location.z}</td>
             <td>
+                <button data-edit-reference="locations" data-id="${location.id}">Изменить</button>
                 <button data-delete-reference="locations" data-id="${location.id}">Удалить</button>
             </td>
         </tr>
@@ -186,12 +190,13 @@ function renderLocationsTable() {
 }
 
 async function loadReferences() {
-    rememberSelections();
-    [state.coordinates, state.locations] = await Promise.all([
+    const values = await Promise.all([
         api('/coordinates'),
         api('/locations'),
     ]);
 
+    rememberSelections();
+    [state.coordinates, state.locations] = values;
     updateReferenceSelects();
     $('#coordinates-table').innerHTML = renderCoordinatesTable();
     $('#locations-table').innerHTML = renderLocationsTable();
@@ -199,6 +204,7 @@ async function loadReferences() {
 
 function refresh() {
     refreshPending = true;
+    if (pendingChanges) return Promise.resolve();
     if (!refreshPromise) {
         refreshPromise = (async () => {
             do {
@@ -207,17 +213,30 @@ function refresh() {
                     await loadReferences();
                     if (state.section === 'routes') await loadRoutes();
                     if (state.section === 'operations' && state.operation) await runOperation();
-                    if (!state.saving) {
+                    if (!state.saving && !pendingChanges) {
                         if ($('#route-dialog').open) await syncDraft();
                         if ($('#details-dialog').open) await loadDetails();
                     }
                 } catch (error) {
                     $('#status').textContent = error.message;
                 }
-            } while (refreshPending);
+            } while (refreshPending && !pendingChanges);
         })().finally(() => { refreshPromise = null; });
     }
     return refreshPromise;
+}
+
+async function change(action) {
+    pendingChanges++;
+    try {
+        return await action();
+    } catch (error) {
+        refreshPending = true;
+        throw error;
+    } finally {
+        pendingChanges--;
+        if (!pendingChanges && (refreshPending || changeSocket?.readyState !== 1)) await refresh();
+    }
 }
 
 const routeFields = {
@@ -258,7 +277,8 @@ function showDraftNotice() {
     const missing = missingReferences(draft);
     if (draft.deleted || missing.length) {
         const removed = [draft.deleted ? 'Маршрут' : '', ...missing.map(([field]) => routeFields[field])].filter(Boolean);
-        messages.push(`${removed.join(', ')} удалены другим пользователем. Нажмите «Сохранить», чтобы создать заново с новыми ID, или «Отмена», чтобы закрыть форму без восстановления.`);
+        const verb = removed.length > 1 ? 'удалены' : { Маршрут: 'удалён', Координаты: 'удалены', Начало: 'удалено', Конец: 'удалён' }[removed[0]];
+        messages.push(`${removed.join(', ')} ${verb} другим пользователем. Нажмите «Сохранить», чтобы создать заново с новыми ID, или «Отмена», чтобы закрыть форму без восстановления.`);
     }
     $('#route-notice').textContent = messages.join('\n');
 }
@@ -270,7 +290,7 @@ async function syncDraft() {
     if (draft.id && !draft.deleted) {
         try {
             const latest = await api('/routes/' + draft.id);
-            if (state.draft !== draft || !$('#route-dialog').open || state.saving) return;
+            if (state.draft !== draft || !$('#route-dialog').open || state.saving || pendingChanges) return;
             const values = routeValues(latest);
             const form = $('#route-form');
             for (const field of Object.keys(routeFields)) {
@@ -294,7 +314,7 @@ async function syncDraft() {
             draft.version = latest.version;
             rememberSelections();
         } catch (error) {
-            if (state.draft !== draft || state.saving) return;
+            if (state.draft !== draft || state.saving || pendingChanges) return;
             if (error.status !== 404) throw error;
             draft.deleted = true;
         }
@@ -303,8 +323,8 @@ async function syncDraft() {
 }
 
 async function editRoute(id = null, snapshot = null) {
-    const route = snapshot || (id ? await api('/routes/' + id) : null);
     await loadReferences();
+    const route = snapshot || (id ? await api('/routes/' + id) : null);
     state.draft = {
         id: route?.id ?? null,
         version: route?.version ?? null,
@@ -340,13 +360,12 @@ async function editRoute(id = null, snapshot = null) {
     $('#route-dialog').showModal();
     rememberSelections();
     showDraftNotice();
-    await syncDraft();
 }
 
-async function loadDetails() {
+async function loadDetails(route = null) {
+    const id = state.detailId;
     try {
-        const id = state.detailId;
-        const route = await api('/routes/' + id);
+        route ??= await api('/routes/' + id);
         if (state.detailId !== id) return;
         if (state.detailSnapshot) {
             const previous = routeValues(state.detailSnapshot);
@@ -372,14 +391,19 @@ async function loadDetails() {
             .join('');
         $('#details').innerHTML = `<dl>${details}</dl>`;
         $('#details-dialog .error').textContent = '';
+        $('#edit-details').hidden = false;
         $('#edit-details').disabled = false;
+        $('#close-details').textContent = 'Закрыть';
     } catch (error) {
+        if (state.detailId !== id) return;
         if (error.status === 404 && state.detailSnapshot) {
             state.detailDeleted = true;
             $('#details-notice').textContent = 'Маршрут или связанные координаты/локации удалены другим пользователем. Нажмите «Сохранить», чтобы создать заново, или «Отмена», чтобы закрыть окно без восстановления.';
             $('#restore-details').hidden = false;
+            $('#details-dialog .error').textContent = '';
+            $('#close-details').textContent = 'Отмена';
         } else {
-            $('#details-dialog .error').textContent = error.message;
+            $('#details-dialog .error').textContent = error.status === 404 ? 'Маршрут не существует.' : error.message;
         }
     }
 }
@@ -390,17 +414,29 @@ async function viewRoute(id) {
     state.detailDeleted = false;
     $('#details').textContent = '';
     $('#details-notice').textContent = '';
+    $('#details-dialog .error').textContent = '';
     $('#restore-details').hidden = true;
+    $('#edit-details').hidden = true;
+    $('#close-details').textContent = 'Закрыть';
     await loadDetails();
-    $('#details-dialog').showModal();
+    if (state.detailId === id && !$('#details-dialog').open) $('#details-dialog').showModal();
 }
 
-function newReference(type) {
+function openReference(type, id = null) {
     const form = $('#reference-form');
     form.reset();
     form.dataset.type = type;
+    form.dataset.id = id ?? '';
     const location = type === 'locations';
     $('#reference-title').textContent = location ? 'Новая локация' : 'Новые координаты';
+    if (id !== null) {
+        const value = state[type].find(item => item.id === id);
+        if (!value) throw new Error('Объект уже удалён. Обновите список.');
+        $('#reference-title').textContent = (location ? 'Изменение локации #' : 'Изменение координат #') + id;
+        for (const name of location ? ['x', 'y', 'z', 'name'] : ['x', 'y']) {
+            form.elements[name].value = value[name];
+        }
+    }
     $('#location-z').hidden = $('#location-name').hidden = !location;
     form.elements.z.required = location;
     for (const name of ['x', 'y', 'z']) {
@@ -468,41 +504,38 @@ function submit(formId, handler) {
 }
 
 async function saveRoute(data) {
-    if (!data.name.trim()) {
-        throw new Error('Название не должно быть пустым');
-    }
-    if (data.distance && (BigInt(data.distance) < 2n || BigInt(data.distance) > LONG_MAX)) {
-        throw new Error('Расстояние: от 2 до 9223372036854775807');
-    }
-    const body = {
-        name: data.name,
-        coordinatesId: Number(data.coordinatesId),
-        fromId: Number(data.fromId),
-        toId: data.toId ? Number(data.toId) : null,
-        // Long передаём строкой, чтобы JavaScript не округлил большое число.
-        distance: data.distance || null,
-        rating: Number(data.rating),
-        version: state.draft.version,
-    };
-    rememberSelections();
-    const draft = state.draft;
-    const recreate = draft.deleted || missingReferences(draft).length > 0;
-    state.saving = true;
-    try {
-        await api('/routes/save', {
-            method: 'POST',
-            body: JSON.stringify(draftRequest(draft, { ...body, version: draft.version }, recreate)),
-        });
-        $('#route-dialog').close();
-        state.draft = null;
-    } catch (error) {
-        state.saving = false;
-        await refresh();
-        throw error;
-    } finally {
-        state.saving = false;
-    }
-    await refresh();
+    return change(async () => {
+        if (!data.name.trim()) {
+            throw new Error('Название не должно быть пустым');
+        }
+        if (data.distance && (BigInt(data.distance) < 2n || BigInt(data.distance) > LONG_MAX)) {
+            throw new Error('Расстояние: от 2 до 9223372036854775807');
+        }
+        const body = {
+            name: data.name,
+            coordinatesId: Number(data.coordinatesId),
+            fromId: Number(data.fromId),
+            toId: data.toId ? Number(data.toId) : null,
+            // Long передаём строкой, чтобы JavaScript не округлил большое число.
+            distance: data.distance || null,
+            rating: Number(data.rating),
+            version: state.draft.version,
+        };
+        rememberSelections();
+        const draft = state.draft;
+        const recreate = draft.deleted || missingReferences(draft).length > 0;
+        state.saving = true;
+        try {
+            await api('/routes/save', {
+                method: 'POST',
+                body: JSON.stringify(draftRequest(draft, { ...body, version: draft.version }, recreate)),
+            });
+            $('#route-dialog').close();
+            state.draft = null;
+        } finally {
+            state.saving = false;
+        }
+    });
 }
 
 function draftRequest(draft, route, recreateDeleted) {
@@ -519,65 +552,74 @@ function draftRequest(draft, route, recreateDeleted) {
 }
 
 async function restoreDetails(button) {
-    const route = state.detailSnapshot;
-    if (!route) return;
-    button.disabled = true;
-    state.saving = true;
-    try {
-        const restored = await api('/routes/save', {
-            method: 'POST',
-            body: JSON.stringify(draftRequest({ id: route.id, refs: {
-                coordinatesId: route.coordinates, fromId: route.from, toId: route.to,
-            } }, {
-                name: route.name, coordinatesId: route.coordinates.id, fromId: route.from.id,
-                toId: route.to?.id ?? null, distance: route.distance, rating: route.rating, version: route.version,
-            }, true)),
-        });
-        state.detailId = restored.id;
-        state.detailSnapshot = restored;
-        state.detailDeleted = false;
-        $('#details-notice').textContent = `Создан новый маршрут #${restored.id}.`;
-        $('#restore-details').hidden = true;
-    } catch (error) {
-        $('#details-dialog .error').textContent = error.message;
-    } finally {
-        button.disabled = false;
-        state.saving = false;
-    }
-    await refresh();
+    return change(async () => {
+        const route = state.detailSnapshot;
+        if (!route) return;
+        button.disabled = true;
+        state.saving = true;
+        try {
+            const restored = await api('/routes/save', {
+                method: 'POST',
+                body: JSON.stringify(draftRequest({ id: route.id, refs: {
+                    coordinatesId: route.coordinates, fromId: route.from, toId: route.to,
+                } }, {
+                    name: route.name, coordinatesId: route.coordinates.id, fromId: route.from.id,
+                    toId: route.to?.id ?? null, distance: route.distance, rating: route.rating, version: route.version,
+                }, true)),
+            });
+            state.detailId = restored.id;
+            await loadDetails(restored);
+            state.detailSnapshot = restored;
+            state.detailDeleted = false;
+            $('#details-notice').textContent = `Создан новый маршрут #${restored.id}.`;
+            $('#restore-details').hidden = true;
+        } catch (error) {
+            refreshPending = true;
+            $('#details-dialog .error').textContent = error.message;
+        } finally {
+            button.disabled = false;
+            state.saving = false;
+        }
+    });
 }
 
 async function saveReference(data, form) {
-    const type = form.dataset.type;
-    let body;
-    if (type === 'coordinates') {
-        if (BigInt(data.x) > 509n || BigInt(data.x) < LONG_MIN) {
-            throw new Error('X: от -9223372036854775808 до 509');
-        }
-        if (BigInt(data.y) <= -897n || BigInt(data.y) > LONG_MAX) {
-            throw new Error('Y: от -896 до 9223372036854775807');
-        }
-        body = { x: data.x, y: data.y };
-    } else {
-        body = { name: data.name, x: Number(data.x), y: Number(data.y), z: Number(data.z) };
-        if (![body.x, body.y, body.z].every(Number.isFinite) || !Number.isFinite(Math.fround(body.x))) {
-            throw new Error('Координаты должны быть конечными числами в диапазоне Float для X и Double для Y, Z');
-        }
-    }
-    const created = await api('/' + type, { method: 'POST', body: JSON.stringify(body) });
-    $('#reference-dialog').close();
-    await loadReferences();
-    if ($('#route-dialog').open) {
-        const form = $('#route-form');
+    return change(async () => {
+        const type = form.dataset.type;
+        let body;
         if (type === 'coordinates') {
-            form.elements.coordinatesId.value = created.id;
-        } else if (!form.elements.fromId.value) {
-            form.elements.fromId.value = created.id;
+            if (BigInt(data.x) > 509n || BigInt(data.x) < LONG_MIN) {
+                throw new Error('X: от -9223372036854775808 до 509');
+            }
+            if (BigInt(data.y) <= -897n || BigInt(data.y) > LONG_MAX) {
+                throw new Error('Y: от -896 до 9223372036854775807');
+            }
+            body = { x: data.x, y: data.y };
         } else {
-            form.elements.toId.value = created.id;
+            body = { name: data.name, x: Number(data.x), y: Number(data.y), z: Number(data.z) };
+            if (![body.x, body.y, body.z].every(Number.isFinite) || !Number.isFinite(Math.fround(body.x))) {
+                throw new Error('Координаты должны быть конечными числами в диапазоне Float для X и Double для Y, Z');
+            }
         }
-    }
-    await refresh();
+        const id = form.dataset.id;
+        const created = await api('/' + type + (id ? '/' + id : ''), {
+            method: id ? 'PUT' : 'POST', body: JSON.stringify(body),
+        });
+        $('#reference-dialog').close();
+        if (!id && !state[type].some(value => value.id === created.id)) state[type].push(created);
+        updateReferenceSelects();
+        if (!id && $('#route-dialog').open) {
+            const form = $('#route-form');
+            if (type === 'coordinates') {
+                form.elements.coordinatesId.value = String(created.id);
+            } else if (!form.elements.fromId.value) {
+                form.elements.fromId.value = String(created.id);
+            } else {
+                form.elements.toId.value = String(created.id);
+            }
+        }
+        rememberSelections();
+    });
 }
 
 async function applyFilters(data) {
@@ -620,18 +662,20 @@ async function runBetweenOperation(data) {
 }
 
 async function confirmDelete(button) {
-    button.disabled = true;
-    try {
-        const { type, id, version } = state.deletion;
-        const query = type === 'routes' ? `?version=${version}` : '';
-        await api(`/${type}/${id}${query}`, { method: 'DELETE' });
-        $('#delete-dialog').close();
-        await refresh();
-    } catch (error) {
-        $('#delete-dialog .error').textContent = error.message;
-    } finally {
-        button.disabled = false;
-    }
+    return change(async () => {
+        button.disabled = true;
+        try {
+            const { type, id, version } = state.deletion;
+            const query = type === 'routes' ? `?version=${version}` : '';
+            await api(`/${type}/${id}${query}`, { method: 'DELETE' });
+            $('#delete-dialog').close();
+        } catch (error) {
+            refreshPending = true;
+            $('#delete-dialog .error').textContent = error.message;
+        } finally {
+            button.disabled = false;
+        }
+    });
 }
 
 async function handleClick(event) {
@@ -652,7 +696,10 @@ async function handleClick(event) {
             button.closest('dialog').close();
         }
         if (button.dataset.new) {
-            newReference(button.dataset.new);
+            openReference(button.dataset.new);
+        }
+        if (button.dataset.editReference) {
+            openReference(button.dataset.editReference, Number(button.dataset.id));
         }
         if (button.dataset.view) {
             await viewRoute(Number(button.dataset.view));
@@ -672,8 +719,17 @@ async function handleClick(event) {
                 await editRoute();
                 break;
             case 'edit-details':
-                $('#details-dialog').close();
-                await editRoute(state.detailId, state.detailDeleted ? state.detailSnapshot : null);
+                if (!state.detailSnapshot) break;
+                button.disabled = true;
+                try {
+                    await editRoute(state.detailId, state.detailDeleted ? state.detailSnapshot : null);
+                    $('#details-dialog').close();
+                } catch (error) {
+                    if (error.status === 404) await loadDetails();
+                    else $('#details-dialog .error').textContent = error.message;
+                } finally {
+                    button.disabled = false;
+                }
                 break;
             case 'previous':
                 state.page--;
@@ -721,6 +777,7 @@ function bindEvents() {
 function connectChanges() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(`${protocol}//${window.location.host}/ws/changes`);
+    changeSocket = socket;
     socket.onopen = () => {
         $('#connection-status').textContent = '';
         refresh();
@@ -729,6 +786,7 @@ function connectChanges() {
         if (event.data === 'changed') refresh();
     };
     socket.onclose = () => {
+        if (pendingChanges) refreshPending = true;
         $('#connection-status').textContent = 'Связь с сервером прервана. Переподключаемся; введённые данные сохранены в открытой форме.';
         setTimeout(connectChanges, 2000);
     };

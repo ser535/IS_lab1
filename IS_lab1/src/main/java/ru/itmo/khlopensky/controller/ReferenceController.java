@@ -29,6 +29,16 @@ public class ReferenceController {
     @ResponseStatus(HttpStatus.CREATED)
     public Location createLocation(@Valid @RequestBody LocationRequest request) { return service.create(request); }
 
+    @PutMapping("/coordinates/{id}")
+    public Coordinates updateCoordinates(@PathVariable int id, @Valid @RequestBody CoordinatesRequest request) {
+        return service.update(id, request);
+    }
+
+    @PutMapping("/locations/{id}")
+    public Location updateLocation(@PathVariable int id, @Valid @RequestBody LocationRequest request) {
+        return service.update(id, request);
+    }
+
     @DeleteMapping("/coordinates/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void deleteCoordinates(@PathVariable int id) { service.deleteCoordinates(id); }
